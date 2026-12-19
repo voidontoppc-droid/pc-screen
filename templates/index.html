@@ -1,0 +1,276 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VOIDZ Screen Share</title>
+<script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+<style>
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    background: #080d18;
+    color: white;
+    font-family: Arial, sans-serif;
+}
+header {
+    background: #111b2e;
+    padding: 22px;
+    border-bottom: 1px solid #26354e;
+}
+h1 { color: #00e5ff; margin: 0; }
+main {
+    max-width: 900px;
+    margin: 35px auto;
+    padding: 20px;
+}
+.panel {
+    background: #111b2e;
+    padding: 25px;
+    border-radius: 15px;
+    margin-bottom: 20px;
+}
+input {
+    width: 100%;
+    padding: 14px;
+    background: #080d18;
+    border: 1px solid #34445e;
+    color: white;
+    border-radius: 8px;
+    margin: 10px 0;
+}
+button {
+    background: #00cce5;
+    border: none;
+    padding: 13px 20px;
+    border-radius: 8px;
+    font-weight: bold;
+    cursor: pointer;
+    margin: 5px;
+}
+.stop { background: #e04455; color: white; }
+video {
+    width: 100%;
+    background: black;
+    border-radius: 10px;
+    margin-top: 15px;
+    max-height: 500px;
+}
+#status { color: #00e5ff; }
+.hidden { display: none; }
+</style>
+</head>
+<body>
+
+<header>
+<h1>VOIDZ SCREEN SHARE</h1>
+<p>Share your screen anywhere.</p>
+</header>
+
+<main>
+<div class="panel">
+<h2>Start Screen Sharing</h2>
+<button onclick="startHost()">Share My Screen</button>
+</div>
+
+<div class="panel">
+<h2>Join a Room</h2>
+<input id="roomInput" maxlength="6" placeholder="Enter 6-character room code">
+<button onclick="joinViewer()">Join Screen</button>
+</div>
+
+<div class="panel">
+<h2>Connection</h2>
+<h3 id="status">Not connected</h3>
+<h2 id="roomCode"></h2>
+<button id="copyBtn" class="hidden" onclick="copyCode()">Copy Room Code</button>
+<video id="video" autoplay playsinline></video>
+<button id="stopBtn" class="stop hidden" onclick="stopShare()">Stop Sharing</button>
+</div>
+</main>
+
+<script>
+const socket = io();
+let room = "";
+let role = "";
+let pc = null;
+let localStream = null;
+let pendingCandidates = [];
+
+const statusText = document.getElementById("status");
+const video = document.getElementById("video");
+
+function status(message) {
+    statusText.textContent = message;
+}
+
+function createPeer() {
+    pc = new RTCPeerConnection({
+        iceServers: [
+            { urls: "stun:stun.l.google.com:19302" }
+        ]
+    });
+
+    pc.onicecandidate = event => {
+        if (event.candidate) {
+            socket.emit("ice-candidate", {
+                room,
+                candidate: event.candidate
+            });
+        }
+    };
+
+    pc.ontrack = event => {
+        video.srcObject = event.streams[0];
+        status("Screen received successfully!");
+    };
+
+    pc.onconnectionstatechange = () => {
+        if (pc) status("Connection: " + pc.connectionState);
+    };
+}
+
+async function startHost() {
+    try {
+        localStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true
+        });
+
+        room = Array.from(
+            crypto.getRandomValues(new Uint8Array(6)),
+            n => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[n % 32]
+        ).join("");
+
+        role = "host";
+        video.srcObject = localStream;
+
+        document.getElementById("roomCode").textContent = "ROOM: " + room;
+        document.getElementById("copyBtn").classList.remove("hidden");
+        document.getElementById("stopBtn").classList.remove("hidden");
+
+        socket.emit("join-room", { room, role });
+        status("Waiting for viewer...");
+
+        localStream.getVideoTracks()[0].onended = stopShare;
+
+    } catch (error) {
+        status("Screen sharing cancelled or unavailable.");
+    }
+}
+
+function joinViewer() {
+    room = document.getElementById("roomInput").value.trim().toUpperCase();
+
+    if (room.length !== 6) {
+        status("Enter a valid 6-character room code.");
+        return;
+    }
+
+    role = "viewer";
+    socket.emit("join-room", { room, role });
+    status("Joining room...");
+}
+
+socket.on("joined", data => {
+    status("Joined as " + data.role);
+});
+
+socket.on("viewer-joined", async () => {
+    if (role !== "host" || !localStream) return;
+
+    createPeer();
+
+    localStream.getTracks().forEach(track => {
+        pc.addTrack(track, localStream);
+    });
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    socket.emit("offer", {
+        room,
+        description: pc.localDescription
+    });
+
+    status("Connecting to viewer...");
+});
+
+socket.on("offer", async data => {
+    if (role !== "viewer") return;
+
+    createPeer();
+
+    await pc.setRemoteDescription(data.description);
+
+    for (const candidate of pendingCandidates) {
+        await pc.addIceCandidate(candidate);
+    }
+    pendingCandidates = [];
+
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+
+    socket.emit("answer", {
+        room,
+        description: pc.localDescription
+    });
+});
+
+socket.on("answer", async data => {
+    if (pc && role === "host") {
+        await pc.setRemoteDescription(data.description);
+
+        for (const candidate of pendingCandidates) {
+            await pc.addIceCandidate(candidate);
+        }
+        pendingCandidates = [];
+    }
+});
+
+socket.on("ice-candidate", async data => {
+    if (!pc || !pc.remoteDescription) {
+        pendingCandidates.push(data.candidate);
+        return;
+    }
+
+    try {
+        await pc.addIceCandidate(data.candidate);
+    } catch (error) {
+        console.error(error);
+    }
+});
+
+socket.on("error-message", message => status(message));
+
+socket.on("peer-left", () => {
+    status("Other user disconnected.");
+    if (role === "viewer") video.srcObject = null;
+});
+
+function copyCode() {
+    navigator.clipboard.writeText(room);
+    status("Room code copied!");
+}
+
+function stopShare() {
+    if (localStream) {
+        localStream.getTracks().forEach(track => track.stop());
+        localStream = null;
+    }
+
+    if (pc) {
+        pc.close();
+        pc = null;
+    }
+
+    socket.disconnect();
+    video.srcObject = null;
+    status("Screen sharing stopped.");
+    document.getElementById("stopBtn").classList.add("hidden");
+}
+
+</script>
+</body>
+</html>
